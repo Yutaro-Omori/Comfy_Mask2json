@@ -1,11 +1,12 @@
 import os
+import gc
 import json
 import torch
 import folder_paths
 
 
 class VideoInfoExtractor:
-    """ComfyUI標準の Load Video (VIDEO型) から FPS と解像度を自動抽出するノード"""
+    """ComfyUI標準の Load Video (VIDEO型) から FPS と解像度を省メモリで抽出するノード"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -25,7 +26,7 @@ class VideoInfoExtractor:
         width = 0
         height = 0
 
-        # 解像度の取得
+        # 解像度の取得（デコード不要なメソッドを優先）
         if hasattr(video, "get_dimensions"):
             try:
                 w, h = video.get_dimensions()
@@ -33,15 +34,23 @@ class VideoInfoExtractor:
             except Exception:
                 pass
 
-        # FPS（および未取得なら解像度）の取得
-        if hasattr(video, "get_components"):
+        # FPSの取得（軽量メソッドがあれば優先）
+        if hasattr(video, "get_frame_rate"):
+            try:
+                fps = float(video.get_frame_rate())
+            except Exception:
+                pass
+        elif hasattr(video, "frame_rate") and video.frame_rate is not None:
+            fps = float(video.frame_rate)
+        elif hasattr(video, "get_components"):
             components = video.get_components()
             if hasattr(components, "frame_rate") and components.frame_rate is not None:
                 fps = float(components.frame_rate)
             if (width == 0 or height == 0) and hasattr(components, "images") and components.images is not None:
-                # images shape: (B, H, W, C)
                 height = int(components.images.shape[1])
                 width = int(components.images.shape[2])
+            del components
+            gc.collect()
 
         video_meta = {
             "fps": round(fps, 4),
@@ -54,7 +63,7 @@ class VideoInfoExtractor:
 
 
 class MaskCentroidAreaToJSON:
-    """マスクバッチから重心と面積を算出しJSON保存するノード（video_meta対応版）"""
+    """マスクバッチから重心と面積を省メモリで算出しJSON保存するノード"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -79,6 +88,7 @@ class MaskCentroidAreaToJSON:
     OUTPUT_NODE = True
     CATEGORY = "mask/tracking"
 
+    @torch.no_grad()
     def export_json(
         self,
         mask,
@@ -90,19 +100,18 @@ class MaskCentroidAreaToJSON:
         orig_height=0,
         scale_by=1.0,
     ):
-        # video_meta が接続されていれば自動で最優先採用
         if video_meta is not None:
             fps = float(video_meta.get("fps", fps))
             orig_width = int(video_meta.get("width", orig_width))
             orig_height = int(video_meta.get("height", orig_height))
 
-        # マスクの形状を (B, H, W) に統一
-        if mask.ndim == 2:
-            mask = mask.unsqueeze(0)
+        # CPU上で処理してGPU/MPSのメモリ不足を防ぐ
+        mask_cpu = mask.detach().to("cpu")
+        if mask_cpu.ndim == 2:
+            mask_cpu = mask_cpu.unsqueeze(0)
 
-        total_frames, mask_h, mask_w = mask.shape
+        total_frames, mask_h, mask_w = mask_cpu.shape
 
-        # 元解像度へ戻すための倍率を決定
         if orig_width > 0 and orig_height > 0:
             scale_x = orig_width / float(mask_w)
             scale_y = orig_height / float(mask_h)
@@ -116,12 +125,15 @@ class MaskCentroidAreaToJSON:
             out_height = int(round(mask_h * scale_y))
             actual_scale = float(scale_by)
 
+        # 座標計算用の1次元インデックス（省メモリ）
+        y_indices = torch.arange(mask_h, dtype=torch.float64)
+        x_indices = torch.arange(mask_w, dtype=torch.float64)
+
         frames_data = []
 
         for idx in range(total_frames):
-            frame_mask = mask[idx] > threshold
-            coords = torch.nonzero(frame_mask, as_tuple=False)  # shape: (N, 2) -> [y, x]
-            area = int(coords.shape[0])
+            frame_mask = (mask_cpu[idx] > threshold)
+            area = int(frame_mask.sum().item())
 
             if area == 0:
                 frames_data.append({
@@ -131,8 +143,12 @@ class MaskCentroidAreaToJSON:
                     "area": 0,
                 })
             else:
-                mean_y = coords[:, 0].float().mean().item()
-                mean_x = coords[:, 1].float().mean().item()
+                # 各行・各列の合計から重心を計算（巨大配列を作らない）
+                row_counts = frame_mask.sum(dim=1, dtype=torch.float64)
+                col_counts = frame_mask.sum(dim=0, dtype=torch.float64)
+
+                mean_y = (row_counts * y_indices).sum().item() / area
+                mean_x = (col_counts * x_indices).sum().item() / area
 
                 frames_data.append({
                     "frame": idx,
@@ -154,7 +170,6 @@ class MaskCentroidAreaToJSON:
             "frames": frames_data,
         }
 
-        # ComfyUI の output フォルダに連番付きで保存
         output_dir = folder_paths.get_output_directory()
         full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
             filename_prefix, output_dir
